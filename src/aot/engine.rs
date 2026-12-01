@@ -61,10 +61,13 @@ pub struct EngineRequest<'a> {
     pub lists_inlined_strings: bool,
 }
 
+#[repr(transparent)]
+#[derive(Copy, Clone)]
 pub struct EngineOptions {
     record: CompileOptions,
 }
 
+bun_core::impl_no_uninit!(EngineOptions);
 bun_core::impl_zeroable!(CompileOptions);
 
 fn default_record() -> CompileOptions {
@@ -156,6 +159,9 @@ fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     if options.keeps_names {
         record.output |= OutputOptions::KEEPS_FUNCTION_NAMES;
     }
+    if options.records_order {
+        record.output |= OutputOptions::RECORDS_ORDER;
+    }
     if options.runs_in_several_realms {
         record.output |= OutputOptions::RUNS_IN_SEVERAL_REALMS;
     }
@@ -218,11 +224,9 @@ impl EngineOptions {
     /// program, and whoever compiles the file again is to compile what this build compiled. The number of threads is left out: it
     /// changes nothing in what is compiled, and builds that differ in it alone write the same file.
     pub fn record_bytes(&self) -> Vec<u8> {
-        let mut record = self.record;
-        record.thread_count = 0;
-        let start = (&raw const record).cast::<u8>();
-        // SAFETY: the record is `repr(C)`, holds no reference, and was zeroed before it was filled.
-        unsafe { core::slice::from_raw_parts(start, size_of::<CompileOptions>()) }.to_vec()
+        let mut options = *self;
+        options.record.thread_count = 0;
+        bun_core::bytes_of(&options).to_vec()
     }
 
     pub fn makes_image(&self) -> bool {
@@ -249,6 +253,7 @@ pub fn compile(
     program: ProgramBytes,
     options: &EngineOptions,
     texts: &SourceTexts,
+    order_file: &[u8],
 ) -> EngineResult {
     let record = options.record;
     let bytes = BunAOTBytes::from_slice(program.as_slice());
@@ -280,6 +285,7 @@ pub fn compile(
             copy_function_source,
             view_function_source,
             release_function_sources,
+            BunAOTBytes::from_slice(order_file),
         );
         EngineResult::new(NonNull::new(result).expect("Bun__AOT__compile returned null"))
     }
@@ -488,6 +494,7 @@ unsafe extern "C" {
         copy_function_source: unsafe extern "C" fn(*mut c_void, u32, *mut u8),
         view_function_source: unsafe extern "C" fn(*mut c_void, u32) -> *const u8,
         release_function_sources: unsafe extern "C" fn(*mut c_void),
+        order_file: BunAOTBytes,
     ) -> *mut BunAOTResult;
     fn Bun__AOT__resultSection(result: *const BunAOTResult, section: u32) -> BunAOTBytes;
     fn Bun__AOT__freeResult(result: *mut BunAOTResult);

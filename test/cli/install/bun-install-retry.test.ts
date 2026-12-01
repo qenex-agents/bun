@@ -1,5 +1,6 @@
 import { file, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { once } from "events";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { access, writeFile } from "fs/promises";
 import {
@@ -13,8 +14,10 @@ import {
   toBeWorkspaceLink,
   toHaveBins,
 } from "harness";
+import { connect, createServer, type AddressInfo } from "net";
 import { join } from "path";
 import { pathToFileURL } from "url";
+import { constants, gzipSync } from "zlib";
 import {
   dummyAfterAll,
   dummyAfterEach,
@@ -569,6 +572,19 @@ describe.concurrent("backoff", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.each(["manifest", "tarball"] as const)("retries a %s whose Content-Encoding is unfinished", async failing => {
+    const unfinished = gzipSync("{}", { finishFlush: constants.Z_SYNC_FLUSH });
+    using registry = flakyRegistry((kind, hit) =>
+      kind === failing && hit === 1 ? new Response(unfinished, { headers: { "Content-Encoding": "gzip" } }) : undefined,
+    );
+    using dir = project(registry.url);
+    const { lines, out, exitCode } = await install(String(dir));
+    expect(lines).toContain("Decompression error: ZlibError");
+    expect(out).toContain("1 package installed");
+    expect(registry.at[failing]).toHaveLength(2);
+    expect(exitCode).toBe(0);
+  });
+
   // With a lockfile the tarball is downloaded by the linker's own wait loop.
   it.each(["hoisted", "isolated"])("the %s linker waits for a tarball that backs off", async linker => {
     using registry = flakyRegistry((kind, hit) => (kind === "tarball" && hit <= 2 ? busy(500) : undefined));
@@ -688,6 +704,57 @@ describe.concurrent("backoff", () => {
     expect(registry.authorization).toEqual({
       manifest: ["Bearer retry-token", "Bearer retry-token", "Bearer retry-token"],
       tarball: ["Bearer retry-token", "Bearer retry-token", "Bearer retry-token"],
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  it("keeps the connection alive again after a proxy refused a tunnel", async () => {
+    const seen: [string, string | null][] = [];
+    using registry = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      fetch(request) {
+        const { origin, pathname } = new URL(request.url);
+        seen.push([pathname, request.headers.get("connection")]);
+        if (pathname.endsWith(".tgz")) return new Response(file(join(import.meta.dir, "bar-0.0.2.tgz")));
+        const dist = { tarball: `${origin}/bar-0.0.2.tgz` };
+        return Response.json({ name: "bar", versions: { "0.0.2": { name: "bar", version: "0.0.2", dist } } });
+      },
+    });
+    let tunnels = 0;
+    await using proxy = createServer(client => {
+      client.on("error", () => {});
+      let head = "";
+      client.on("data", function onHead(chunk) {
+        head += chunk;
+        if (!head.endsWith("\r\n\r\n")) return;
+        client.off("data", onHead);
+        if (++tunnels === 1) return client.end("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        const upstream = connect(registry.port!, "127.0.0.1", () => {
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          client.pipe(upstream).pipe(client);
+        });
+        upstream.on("error", () => client.destroy());
+        client.on("close", () => upstream.destroy());
+      });
+    }).listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    using dir = project(registry.url.href);
+    writeFileSync(join(String(dir), "ca.pem"), tls.cert);
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const { err, exitCode } = await install(
+      String(dir),
+      { https_proxy: proxyUrl, HTTPS_PROXY: proxyUrl, no_proxy: "", NO_PROXY: "" },
+      "--cafile=ca.pem",
+    );
+    expect(err).not.toContain("error:");
+    expect({ seen, tunnels }).toEqual({
+      seen: [
+        ["/bar", "keep-alive"],
+        ["/bar-0.0.2.tgz", "keep-alive"],
+      ],
+      tunnels: 2,
     });
     expect(exitCode).toBe(0);
   });
@@ -1157,6 +1224,62 @@ describe.concurrent("a tarball that cannot be installed", () => {
       }
     }
   }
+});
+
+describe.concurrent.each(["hoisted", "isolated"])("%s: a tarball that is gone is requested once", linker => {
+  it.each([
+    ["dependencies", "1.0.0-canary.1234"],
+    ["dependencies", "1.0.0+build.1234"],
+    ["optionalDependencies", "1.0.0-canary.1234"],
+  ])("%s, %s", async (group, version) => {
+    // With a second package, the strings of the lockfile move before the linker starts.
+    const other = "1.0.0-canary.5678";
+    const files = { "package/package.json": JSON.stringify({ name: "pkg", version: other }) };
+    const tarball = await new Bun.Archive(files, { compress: "gzip" }).bytes();
+    let requests = 0;
+    using registry = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const { origin, pathname } = new URL(request.url);
+        if (pathname === "/other.tgz") return new Response(tarball);
+        if (pathname === "/gone.tgz") {
+          requests++;
+          return new Response("gone", { status: 404 });
+        }
+        return Response.json({
+          name: "pkg",
+          versions: {
+            [version]: { name: "pkg", dist: { tarball: `${origin}/gone.tgz` } },
+            [other]: { name: "pkg", dist: { tarball: `${origin}/other.tgz` } },
+          },
+        });
+      },
+    });
+    using dir = tempDir("tarball-gone-once", {
+      "package.json": JSON.stringify({ devDependencies: { other: `npm:pkg@${other}` }, [group]: { pkg: version } }),
+      "bunfig.toml": Bun.TOML.stringify({ install: { cache: "./.bun-cache", registry: registry.url.href, linker } }),
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "install"],
+      cwd: String(dir),
+      env: { ...env, BUN_INSTALL_CACHE_DIR: undefined },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const isRequired = group === "dependencies";
+    expect({
+      requests,
+      messages: err.split("\n").filter(line => /^(error|warn):/.test(line)),
+      other: await file(join(String(dir), "node_modules", "other", "package.json")).json(),
+      exitCode,
+    }).toEqual({
+      requests: 1,
+      messages: [`${isRequired ? "error" : "warn"}: GET ${registry.url.href}gone.tgz - 404`],
+      other: { name: "pkg", version: other },
+      exitCode: isRequired ? 1 : 0,
+    });
+  });
 });
 
 describe.concurrent("an optional dependency whose tarball is gone", () => {

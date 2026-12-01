@@ -4380,6 +4380,41 @@ describe.concurrent(
       },
     );
 
+    // A queued frame holds one callback, so a write that lands in the same frame completes the
+    // write before it. That callback is the JS here: the socket is native.
+    it("previous write's callback running while the next write is queued, native writer", async () => {
+      const result = await run(/* js */ `
+      const server = http2.createServer({ settings: { initialWindowSize: 100 } });
+      server.on("error", die("server error"));
+      const body = new Promise(resolve => {
+        server.on("stream", (stream, headers) => {
+          if (headers[":path"] === "/blocked") return;
+          const chunks = [];
+          stream.on("data", c => chunks.push(c));
+          stream.on("end", () => resolve(Buffer.concat(chunks)));
+        });
+      });
+      await new Promise(r => server.listen(0, "127.0.0.1", r));
+      const session = http2.connect("http://127.0.0.1:" + server.address().port);
+      session.on("error", die("session error"));
+      await new Promise(r => session.once("remoteSettings", r));
+      const blocked = session.request({ ":method": "POST", ":path": "/blocked" });
+      const req = session.request({ ":method": "POST", ":path": "/" });
+      blocked._write(Buffer.alloc(200), "buffer", () => {});
+      const holder = { src: payload(8000, false) };
+      const snap = Buffer.from(holder.src);
+      let fired = false;
+      // write() waits for the callback; _write() queues two writes at once.
+      req._write(Buffer.from("aaa"), "buffer", () => { fired = true; yank(holder, "transfer"); });
+      req._write(holder.src, "buffer", () => req.end());
+      const firedDuringWrite = fired;
+      const got = (await body).subarray(3);
+      console.log(JSON.stringify({ native: !!session.socket._handle, firedDuringWrite, foreign: foreign(got, snap) }));
+      process.exit(0);
+    `);
+      expect(result).toEqual({ native: true, firedDuringWrite: true, foreign: 0 });
+    });
+
     // The session's socket is a native TLSSocket, but one upgraded from a JS Duplex
     // (tls.connect({ socket })), so every TLS record is written through that Duplex's JS.
     // Oracle: the request body a real secure server receives.
@@ -4536,20 +4571,24 @@ it("http2 pushStream reports header values containing CR, LF, or NUL through the
 it("http2 pushStream failure reports only via callback, never via stream 'error'", async () => {
   // node creates the ServerHttp2Stream only after pushPromise succeeds, so a validation
   // failure never reaches a stream 'error' event. bun must create the stream first, but the
-  // teardown must stay silent: the callback is the sole error channel. The diagnostics_channel
-  // publish is the only way user code can observe the pushed stream before the callback, so use
-  // it to attach a listener and prove nothing is emitted.
+  // teardown must stay silent: the callback is the sole error channel. Nobody is handed that
+  // stream, so attach the listeners where pushStream() ends its readable side.
   const pushedStreams = [];
-  const onCreated = ({ stream, headers }) => {
-    if (headers[":path"] !== "/pushed") return;
-    stream.on("error", err => pushedStreams.push({ event: "error", code: err?.code }));
-    stream.on("close", () => pushedStreams.push({ event: "close", destroyed: stream.destroyed }));
-  };
-  dc.subscribe("http2.server.stream.created", onCreated);
+  const published = [];
+  const onPublish = ({ stream }, name) => published.push(`${name} ${stream.id}`);
+  const channels = ["created", "start", "error", "close"].map(event => `http2.server.stream.${event}`);
+  for (const name of channels) dc.subscribe(name, onPublish);
 
   const server = http2.createServer();
   const { promise: callbackResult, resolve: onCallback } = Promise.withResolvers();
   server.on("stream", stream => {
+    const prototype = Object.getPrototypeOf(stream);
+    prototype.push = function (chunk) {
+      delete prototype.push;
+      this.on("error", err => pushedStreams.push({ event: "error", code: err?.code }));
+      this.on("close", () => pushedStreams.push({ event: "close", destroyed: this.destroyed }));
+      return this.push(chunk);
+    };
     stream.pushStream({ ":path": "/pushed", "x-bad": "a\nb" }, (err, pushed) => {
       onCallback({ code: err?.code, pushed });
       stream.respond({ ":status": 200 });
@@ -4573,9 +4612,14 @@ it("http2 pushStream failure reports only via callback, never via stream 'error'
     // Let any scheduled 'error'/'close' emissions from destroy() run.
     await new Promise(resolve => setImmediate(resolve));
     expect(pushedStreams).toEqual([{ event: "close", destroyed: true }]);
+    expect(published).toEqual([
+      "http2.server.stream.created 1",
+      "http2.server.stream.start 1",
+      "http2.server.stream.close 1",
+    ]);
     client.close();
   } finally {
-    dc.unsubscribe("http2.server.stream.created", onCreated);
+    for (const name of channels) dc.unsubscribe(name, onPublish);
     server.close();
   }
 });
@@ -6132,7 +6176,11 @@ it("http2 server sends each session's frames to its own peer under interleaved r
   }
 });
 
-it("fails the whole session when an outbound header block cannot be encoded", async () => {
+it.each([
+  ["string", value => ({ "test-header": value })],
+  ["array", value => ({ "test-header": ["short", value] })],
+  ["raw list", value => ["test-header", value]],
+])("fails the whole session when an outbound header block cannot be encoded (%s)", async (_, headers) => {
   // A header block the HPACK encoder cannot emit is a COMPRESSION_ERROR (9) against the
   // session in node, so the session and the in-flight request both see
   // ERR_HTTP2_SESSION_ERROR rather than a per-stream error.
@@ -6142,7 +6190,7 @@ it("fails the whole session when an outbound header block cannot be encoded", as
     const client = http2.connect(`http://localhost:${port}`, { maxSendHeaderBlockLength: 100000 });
     const sessionError = new Promise(resolve => client.on("error", resolve));
     const requestError = new Promise(resolve => {
-      const req = client.request({ "test-header": Buffer.alloc(90000, "A").toString() });
+      const req = client.request(headers(Buffer.alloc(90000, "A").toString()));
       req.on("error", resolve);
       req.end();
     });
@@ -6792,14 +6840,16 @@ for (const secure of [true, false]) {
         { eval: true, workerData: { port: server.address().port, secure, bytes, clientsAreGone } },
       );
       const exited = once(clients, "exit");
-      await once(clients, "message");
+      // Rejects with an error of the worker. An exit that comes first answers with its code.
+      expect(await Promise.race([once(clients, "message"), exited])).toEqual(["connected"]);
       clients.postMessage("write and leave");
       // This loop reads nothing meanwhile, so each client is gone by the time it answers.
-      if (Atomics.wait(clientsAreGone, 0, 0, 30_000) === "timed-out") {
+      const waited = Atomics.wait(clientsAreGone, 0, 0, 30_000);
+      if (waited === "timed-out") {
         server.close();
         await clients.terminate();
-        throw new Error("The clients did not leave within 30 seconds");
       }
+      expect(["ok", "not-equal"]).toContain(waited);
       await allStreams.promise;
       const [exitCode] = await exited;
       // Calls back only once every session is closed.

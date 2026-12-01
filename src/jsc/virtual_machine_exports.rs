@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 
 use crate::{
-    JSGlobalObject, JSPromise, JSValue, Strong, Task, VirtualMachineRef as VirtualMachine,
+    CppTask, JSGlobalObject, JSPromise, JSValue, Strong, Task, VirtualMachineRef as VirtualMachine,
 };
 use bun_core::String as BunString;
 use bun_sourcemap::SourceProviderMap;
@@ -63,11 +63,7 @@ fn absolute_directory(directory: &BunString) -> Box<[u8]> {
     } else {
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
         match bun_sys::getcwd_z(&mut cwd_buf) {
-            Ok(cwd) => bun_paths::resolve_path::join::<bun_paths::resolve_path::platform::Auto>(&[
-                cwd.as_bytes(),
-                &directory,
-            ])
-            .to_vec(),
+            Ok(cwd) => bun_paths::Path::join(&[cwd, &directory]).to_vec(),
             Err(_) => directory,
         }
     };
@@ -95,32 +91,18 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
 /// `ScriptExecutionContext::postTask` — the context addresses the thread's VM
 /// directly because it outlives the `Zig::GlobalObject` it was created with.
 // HOST_EXPORT(Bun__VM__queueTask, c)
-pub fn vm_queue_task(this: &VirtualMachine, task: *mut crate::cpp_task::CppTask) {
+pub fn vm_queue_task(this: &VirtualMachine, task: crate::cpp_task::CppTask) {
     crate::mark_binding!();
-    this.event_loop().enqueue_task(Task::init(task));
+    this.event_loop().enqueue_task(Task::new::<CppTask>(task));
 }
 
 /// [`vm_queue_task`] for a task that must let the loop poll I/O and timers
 /// first (a drain re-posting its own continuation).
 // HOST_EXPORT(Bun__VM__queueTaskAfterYield, c)
-pub fn vm_queue_task_after_yield(this: &VirtualMachine, task: *mut crate::cpp_task::CppTask) {
+pub fn vm_queue_task_after_yield(this: &VirtualMachine, task: crate::cpp_task::CppTask) {
     crate::mark_binding!();
-    this.event_loop().enqueue_task_after_yield(Task::init(task));
-}
-
-/// Off-thread counterpart of [`vm_queue_task`] (`postTaskConcurrently`: the
-/// debugger and signal threads, work no script initiated), so it lands on the
-/// regular loop: see [`crate::VmHandle::post_cpp_task`].
-// HOST_EXPORT(Bun__VmHandle__queueTaskConcurrently, c)
-#[allow(clippy::not_unsafe_ptr_arg_deref)] // the C ABI boundary is the unsafe part
-pub fn vm_handle_queue_task_concurrently(
-    r: *const crate::vm_handle::Shared,
-    task: *mut crate::cpp_task::CppTask,
-) {
-    crate::mark_binding!();
-    // SAFETY: C++ passes the reference its ScriptExecutionContext holds, and
-    // hands over a live heap EventLoopTask.
-    unsafe { crate::VmHandle::borrow_ref(r).post_cpp_task(crate::LoopKind::Regular, task) };
+    this.event_loop()
+        .enqueue_task_after_yield(Task::new::<CppTask>(task));
 }
 
 // HOST_EXPORT(Bun__handleRejectedPromise, c)
@@ -128,7 +110,7 @@ pub fn vm_handle_queue_task_concurrently(
 /// (decided by promiseRejectionTracker when it happened), or null.
 pub fn handle_rejected_promise(
     global: &JSGlobalObject,
-    promise: &mut JSPromise,
+    promise: &JSPromise,
     rejection_owner: JSValue,
 ) {
     crate::mark_binding!();
@@ -164,14 +146,11 @@ impl HandledPromiseTask {
     }
 }
 
-impl bun_event_loop::Taskable for HandledPromiseTask {
+impl bun_event_loop::BoxedTask for HandledPromiseTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::HandledPromise;
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract — boxed in `handle_handled_promise`.
-        drop(unsafe { bun_core::heap::take(this) });
-    }
+    fn release_unrun(self: Box<Self>) {}
     /// Enters no context.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(&self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }

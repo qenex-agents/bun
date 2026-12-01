@@ -126,7 +126,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct 
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
 #ifdef LIBUS_USE_LIBUV
-    loop->data.sweep_timer = us_create_timer(loop, 1, 0);
+    loop->data.sweep_timer = us_create_timer(loop, 1);
 #else
     loop->data.sweep_next_tick_ns = -1;
 #endif
@@ -369,22 +369,14 @@ void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
 }
 
 // Called when DNS resolution completes
-// Does not wake up the loop.
-void us_internal_dns_callback(struct us_connecting_socket_t *c, void* addrinfo_req) {
-    (void)addrinfo_req; /* already stored on c by us_socket_group_connect */
+// Wakes up the loop.
+// Can be caleld from any thread.
+void us_internal_dns_callback_threadsafe(struct us_connecting_socket_t *c) {
     struct us_loop_t *loop = c->loop;
     Bun__lock(&loop->data.mutex);
     c->next = loop->data.dns_ready_head;
     loop->data.dns_ready_head = c;
     Bun__unlock(&loop->data.mutex);
-}
-
-// Called when DNS resolution completes
-// Wakes up the loop.
-// Can be caleld from any thread.
-void us_internal_dns_callback_threadsafe(struct us_connecting_socket_t *c, void* addrinfo_req) {
-    struct us_loop_t *loop = c->loop;
-    us_internal_dns_callback(c, addrinfo_req);
     us_wakeup_loop(loop);
 }
 
@@ -567,7 +559,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 struct us_loop_t *loop = accept_group->loop;
                 struct bsd_addr_t addr;
 
-                LIBUS_SOCKET_DESCRIPTOR client_fd = bsd_accept_socket(us_poll_fd(p), &addr);
+                LIBUS_SOCKET_DESCRIPTOR client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared);
                 if (client_fd == LIBUS_SOCKET_ERROR) {
                     /* Todo: start timer here */
 
@@ -635,7 +627,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             break;
                         }
 
-                    } while ((client_fd = bsd_accept_socket(us_poll_fd(p), &addr)) != LIBUS_SOCKET_ERROR);
+                    } while ((client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
                 }
             }
         break;

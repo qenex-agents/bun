@@ -11,10 +11,61 @@ pub struct File {
     pub handle: Fd,
 }
 
+#[cfg(windows)]
+impl From<std::os::windows::io::OwnedHandle> for File {
+    fn from(handle: std::os::windows::io::OwnedHandle) -> Self {
+        Self::from_fd(Fd::from_system(handle.into_raw_handle()))
+    }
+}
+
 impl Drop for File {
     #[inline]
     fn drop(&mut self) {
         self.handle.close();
+    }
+}
+
+/// A [`File`], or a descriptor that someone else closes.
+pub enum MaybeOwnedFile {
+    Owned(File),
+    Borrowed(Fd),
+}
+
+impl MaybeOwnedFile {
+    pub const INVALID: Self = Self::Borrowed(Fd::INVALID);
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+
+    /// As [`File::into_raw`].
+    pub fn into_raw(self) -> Fd {
+        match self {
+            Self::Owned(file) => file.into_raw(),
+            Self::Borrowed(fd) => fd,
+        }
+    }
+}
+
+impl Default for MaybeOwnedFile {
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
+
+impl From<File> for MaybeOwnedFile {
+    fn from(file: File) -> Self {
+        Self::Owned(file)
+    }
+}
+
+impl core::ops::Deref for MaybeOwnedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        match self {
+            Self::Owned(file) => file,
+            Self::Borrowed(fd) => File::borrow(fd),
+        }
     }
 }
 
@@ -49,6 +100,16 @@ impl File {
     #[inline]
     pub fn into_raw(self) -> Fd {
         core::mem::ManuallyDrop::new(self).handle
+    }
+    /// As [`FdExt::make_lib_uv_owned`].
+    pub fn make_lib_uv_owned(mut self) -> core::result::Result<Self, MakeLibUvOwnedError> {
+        self.handle = self.handle.make_lib_uv_owned()?;
+        Ok(self)
+    }
+    /// As [`FdExt::make_lib_uv_owned_for_syscall`].
+    pub fn make_lib_uv_owned_for_syscall(mut self, syscall_tag: Tag) -> Maybe<Self> {
+        self.handle = self.handle.make_lib_uv_owned_for_syscall(syscall_tag)?;
+        Ok(self)
     }
     /// Non-owning `&File` view of an [`Fd`]. Mirrors `Path::new(&OsStr)`.
     #[inline]
@@ -139,22 +200,17 @@ impl File {
     /// Loop `read()` into a **fixed** caller-owned slice until EOF or full.
     /// Returns total bytes read.
     pub fn read_all(&self, buf: &mut [u8]) -> Maybe<usize> {
-        let mut rest = &mut *buf;
-        let mut total_read: usize = 0;
-        while !rest.is_empty() {
-            let n = read(self.handle, rest)?;
-            if n == 0 {
-                break;
-            }
-            rest = &mut rest[n..];
-            total_read += n;
-        }
-        Ok(total_read)
+        self.read_all_buf(BorrowedBuf::from(buf).unfilled())
+    }
+    pub fn read_all_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+        let start = cursor.written();
+        while cursor.capacity() != 0 && read_buf(self.handle, cursor.reborrow())? != 0 {}
+        Ok(cursor.written() - start)
     }
     /// Growable-`Vec` variant (was previously misnamed `read_all`). Kept for
     /// callers that want cursor-relative streaming into an existing `Vec`.
     pub fn read_to_end_into(&self, buf: &mut Vec<u8>) -> Maybe<usize> {
-        read_fill_vec(buf, 8192, |dst, _| read(self.handle, dst))
+        read_fill_vec(buf, 8192, |dst, _| read_buf(self.handle, dst))
     }
     pub fn read_to_end(&self) -> Maybe<Vec<u8>> {
         let mut v = Vec::new();
@@ -197,12 +253,12 @@ impl File {
         read_fill_vec(list, 16, |dst, off| {
             #[cfg(unix)]
             {
-                pread(self.handle, dst, off)
+                pread_buf(self.handle, dst, off)
             }
             #[cfg(not(unix))]
             {
                 let _ = off;
-                read(self.handle, dst)
+                read_buf(self.handle, dst)
             }
         })
     }
@@ -220,17 +276,17 @@ impl File {
     /// Loop `pread()` from `offset` until `buf` is
     /// full or EOF. Returns total bytes read (may be `< buf.len()` on EOF).
     pub fn pread_all(&self, buf: &mut [u8], offset: u64) -> Maybe<usize> {
-        let mut off = offset as i64;
-        let mut total: usize = 0;
-        while total < buf.len() {
-            let n = pread(self.handle, &mut buf[total..], off)?;
-            if n == 0 {
+        self.pread_all_buf(BorrowedBuf::from(buf).unfilled(), offset)
+    }
+    pub fn pread_all_buf(&self, mut cursor: BorrowedCursor<'_, u8>, offset: u64) -> Maybe<usize> {
+        let start = cursor.written();
+        while cursor.capacity() != 0 {
+            let at = offset as i64 + (cursor.written() - start) as i64;
+            if pread_buf(self.handle, cursor.reborrow(), at)? == 0 {
                 break;
             }
-            total += n;
-            off += n as i64;
         }
-        Ok(total)
+        Ok(cursor.written() - start)
     }
 
     // ── seek / stat / kind ───────────────────────────────────────────────
@@ -289,17 +345,6 @@ impl File {
             })
         }
     }
-    /// `File.closeAndMoveTo` — atomically rename `src` → `dest` (cwd-relative),
-    /// closing the handle after the rename so `move_file_z_with_handle`'s
-    /// EXDEV fallback (fstat/lseek/copy on `from_handle`) sees a live handle.
-    /// (On Windows the rename goes through `rename_at_w` →
-    /// `NtSetInformationFile`, which opens its own source handle, so keeping
-    /// `self` open across the call is fine and avoids passing a closed handle
-    /// into the EXDEV fallback.)
-    pub fn close_and_move_to(self, src: &ZStr, dest: &ZStr) -> Maybe<()> {
-        let cwd = Fd::cwd();
-        move_file_z_with_handle(self.handle, cwd, src, cwd, dest)
-    }
     /// `bun.sys.File.getPath` — `getFdPath(self.handle, buf)`.
     #[inline]
     pub fn get_path<'a>(&self, buf: &'a mut bun_paths::PathBuffer) -> Maybe<&'a [u8]> {
@@ -326,13 +371,9 @@ impl File {
         input_path: &[u8],
     ) -> Maybe<Vec<u8>> {
         let dir = dir.as_fd();
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let Some(normalized) = bun_paths::resolve_path::join_abs_string_buf_z_checked::<
-            bun_paths::platform::Loose,
-        >(top_level_dir, &mut buf.0, &[input_path]) else {
-            return Err(Error::from_code(E::ENAMETOOLONG, Tag::open).with_path(input_path));
-        };
-        Self::read_from(dir, normalized.as_bytes())
+        let mut path = bun_paths::Path::resolve(&[top_level_dir, input_path]);
+        path.copy_trailing_sep_from(input_path);
+        Self::read_from(dir, &path)
     }
     /// `bun.sys.File.writeFile` — open + write + close.
     pub fn write_file(dir: impl AsFd, path: &ZStr, data: &[u8]) -> Maybe<()> {
@@ -343,6 +384,7 @@ impl File {
     }
     /// Like [`File::write_file`] but takes the platform-native path type so Windows
     /// callers can pass a `&WStr` without round-tripping through UTF-8.
+    #[cfg(windows)]
     pub fn write_file_os_path(
         dir: impl AsFd,
         path: &bun_paths::OSPathSliceZ,
@@ -371,7 +413,7 @@ pub(crate) mod tests {
     pub(crate) static FD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn open_cwd() -> File {
-        File::open(ZStr::from_static(b".\0"), O::RDONLY, 0).unwrap()
+        File::open(bun_core::zstr!("."), O::RDONLY, 0).unwrap()
     }
 
     #[test]

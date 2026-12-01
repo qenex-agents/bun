@@ -408,6 +408,47 @@ fn a_message_about_a_type_that_its_file_does_not_import_reads_no_tree_that_is_go
     assert_eq!(codes, [2345]);
 }
 
+fn codes_reported_by_a_renewed_checker() -> Option<Vec<u32>> {
+    let files = [
+        (
+            "main.ts",
+            "/// <reference path=\"./bun.d.ts\" />\n\
+             import \"./a\";\nimport \"./far\";\nimport \"./late\";\n",
+        ),
+        (
+            "bun.d.ts",
+            "declare module \"bun\" { type int32 = number; }\n",
+        ),
+        ("a.ts", "export const first = [1].join();\n"),
+        ("far.ts", "export const far = [1, 2, 3].join();\n"),
+        // A contextual signature asks for `ProgramSymbols`.
+        (
+            "late.ts",
+            "export const f: (a: number) => void = a => { const s: string = a; };\n",
+        ),
+    ];
+    with_program(&files, &["./main.ts"], 1, |program| {
+        let [far, late] = ["far.ts", "late.ts"].map(|path| program.file(path));
+        let files = program.files();
+        let _watch = let_trees_go_behind(files, &[far, late]);
+        // SAFETY: no task has begun.
+        unsafe { (program.loaded).renew_checker(&|count, each| (0..count).for_each(each)) };
+        {
+            let _task = ReadingTask::begin();
+            files.note_commit(far);
+        }
+        wait_until_tree_is_gone(files, far)?;
+        let report = check_and_let_trees_go(program, vec![late], LOWERING_PASS);
+        Some(codes_reported(&report, late))
+    })
+}
+
+#[test]
+fn a_renewed_checker_reads_no_tree_that_is_gone() {
+    let codes = ask_until_answered(codes_reported_by_a_renewed_checker);
+    assert_eq!(codes, [2322]);
+}
+
 #[test]
 fn last_call_counts() {
     let files = [
@@ -617,4 +658,81 @@ fn task_numbers_differ_between_passes() {
             assert_eq!(first.diagnostics.len(), second.diagnostics.len());
         });
     }
+}
+
+#[test]
+fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the_commit() {
+    let files = [
+        (
+            "main.ts",
+            "import \"./ring\";\nimport \"./alias\";\nimport \"./member\";\nimport \"./assigned\";\n",
+        ),
+        (
+            "ring.ts",
+            "export type Is<X> = X extends Crate<number> ? { yes: 1 } : { no: 2 };\n\
+             export interface Crate<T> { put: (x: T) => void; kind: Is<Crate<string>>; }\n",
+        ),
+        (
+            "alias.ts",
+            "import type { Is, Crate } from \"./ring\";\n\
+             export const alias: { no: 2 } | null = null as unknown as Is<Crate<string>>;\n",
+        ),
+        (
+            "member.ts",
+            "import type { Crate } from \"./ring\";\n\
+             export const member: { yes: 1 } = null! as Crate<string>[\"kind\"];\n",
+        ),
+        (
+            "assigned.ts",
+            "import type { Crate } from \"./ring\";\n\
+             export function assigned(wide: Crate<string | number>): Crate<string> { return wide; }\n",
+        ),
+    ];
+    with_program(&files, &["./main.ts"], 4, |program| {
+        let ring = program.file("ring.ts");
+        let readers =
+            ["alias.ts", "member.ts", "assigned.ts"].map(|path| (path, program.file(path)));
+        let found = Guarded::new(Vec::new());
+        let mut to_check: Vec<FileId> = (0..program.files().modules.len() as u32)
+            .map(FileId)
+            .collect();
+        to_check.shared_sort_by_key(|&file| program.files().rank_of_file(file));
+        let report = run_queue(
+            program.loaded,
+            program.host,
+            program.request,
+            to_check,
+            &FileWork {
+                requested: &|_| Requested::All,
+                after_file: Some(&|_, file, parts| {
+                    if file != ring {
+                        return;
+                    }
+                    let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
+                        let (path, reader) = readers[part];
+                        checker.set_first_in_order(false, false);
+                        checker.set_requested(Requested::All);
+                        drop(checker.check_file(reader));
+                        found.lock().push((path, checker.was_discarded()));
+                    };
+                    parts.run(readers.len(), &check_reader, &mut || {});
+                }),
+                after_commit: &|_| {},
+                frees_tree: &|_| false,
+                is_last_pass: &|| false,
+                note_cycles_entered: None,
+                cycles_entered_before: &Default::default,
+                first_round: LOWERING_ROUNDS,
+                left_out_bodies: None,
+            },
+        );
+        let mut found: Vec<(&str, bool)> = found.lock().clone();
+        found.shared_sort_unstable();
+        let expected = ["alias.ts", "assigned.ts", "member.ts"].map(|path| (path, true));
+        assert_eq!(found, expected);
+        for (path, reader) in readers {
+            assert_eq!(codes_reported(&report, reader), [0; 0], "{path}");
+        }
+        assert_eq!(codes_reported(&report, ring), [0; 0]);
+    });
 }

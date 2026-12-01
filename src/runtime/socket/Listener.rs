@@ -6,14 +6,15 @@ use core::mem::size_of;
 use std::rc::Rc;
 
 use bun_boringssl_sys as boring_sys;
-use bun_core::{EncodedSlice, String as BunString};
-use bun_io::KeepAlive;
+use bun_core::{CStrRef, EncodedSlice, String as BunString};
+use bun_io::JsKeepAlive;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::strong::Optional as Strong;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, StringJsc as _};
+use bun_ptr::RefPtr;
 use bun_sys::{self, Fd};
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
@@ -40,17 +41,15 @@ use bun_jsc::GlobalRef;
 #[cfg(windows)]
 use bun_libuv_sys::UvHandle as _;
 #[cfg(windows)]
-use bun_node_path as node_path;
-#[cfg(windows)]
 use bun_sys::windows::libuv as uv;
 
 bun_output::define_scoped_log!(log, Listener, visible);
 
 pub(crate) struct Listener {
     pub(crate) handlers: Rc<Handlers>,
-    pub(crate) listener: Cell<ListenerType>,
+    pub(crate) listener: JsCell<ListenerType>,
 
-    pub poll_ref: KeepAlive,
+    pub poll_ref: JsKeepAlive,
     pub(crate) connection: JsCell<UnixOrHost>,
     /// Embedded sweep/iteration list-head for every accepted socket on this
     /// listener. `group.ext` = `*Listener`, so the dispatch handler recovers us
@@ -80,17 +79,11 @@ bun_jsc::impl_abort_handle_owner!(Listener, abort_handle, |this, _cause| {
     Listener::do_stop(unsafe { &*this }, true)
 });
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) enum ListenerType {
-    Uws(*mut uws_sys::ListenSocket),
-    /// Raw heap pointer (not `Box`) to a `WindowsNamedPipeListeningContext`.
-    /// The context's address is registered with libuv (`uv_pipe.data`) for the
-    /// lifetime of the handle, so we must never assert `noalias` over it via a
-    /// Box move or `&mut Listener` that transitively covers the context — that
-    /// would invalidate the pointer libuv holds under Stacked Borrows. Ownership
-    /// is still unique; freed via `close_pipe_and_deinit` → `on_pipe_closed` → `deinit`.
+    Uws(uws_sys::OwnedListenSocket),
     #[cfg(windows)]
-    NamedPipe(NonNull<WindowsNamedPipeListeningContext>),
+    NamedPipe(ListeningPipe),
     #[default]
     None,
 }
@@ -138,7 +131,7 @@ fn prebuilt_ssl_ctx(
     // The context is served as it is: its trust store would not be the `ca` written next to `requestCert`.
     if is_server
         && config.ssl.as_ref().is_some_and(|ssl| ssl.request_cert != 0)
-        && !crate::socket::server_ctx_requests_cert(Some(sc.ctx.as_ptr()))
+        && !crate::socket::server_ctx_requests_cert(Some(&sc.ctx))
     {
         return Err(global
             .err(
@@ -217,7 +210,7 @@ impl Listener {
             let hostname = socket_config.hostname_or_unix.slice();
             if !bun_dns::is_valid_hostname(hostname) {
                 return Err(cx.global().throw_value(
-                    crate::dns_jsc::cares_jsc::not_a_hostname_error(cx.global(), hostname),
+                    crate::dns_jsc::answer_jsc::not_a_hostname_error(cx.global(), hostname),
                 ));
             }
         }
@@ -259,7 +252,7 @@ impl Listener {
                     handlers,
                     connection: JsCell::new(connection),
                     ssl: ssl_enabled,
-                    listener: Cell::new(ListenerType::None),
+                    listener: JsCell::new(ListenerType::None),
                     protos: protos_taken,
                     reject_unauthorized: crate::socket::resolve_reject_unauthorized(
                         vm,
@@ -267,7 +260,7 @@ impl Listener {
                         true,
                     ),
                     pause_on_connect,
-                    poll_ref: KeepAlive::init(),
+                    poll_ref: JsKeepAlive::default(),
                     group: uws::SocketGroup::default(),
                     secure_ctx: JsCell::new(None),
                     strong_data: JsCell::new(Strong::empty()),
@@ -277,10 +270,8 @@ impl Listener {
                 }
                 .into_js_wrapper(cx.global());
                 let js_value = this_value.to_js();
-                let this: *mut Listener = this_value.payload_ptr().as_ptr();
-                // SAFETY: the payload of `this_value`; every field touched below
-                // is `Cell`/`JsCell` or `&self`, so a shared borrow suffices.
-                let this_ref = unsafe { &*this };
+                let this_ref = this_value.payload_guard();
+                let this: *mut Listener = this_ref.as_ptr();
                 // TODO: server_name is not supported on named pipes, I belive its , lets wait for
                 // someone to ask for it
 
@@ -293,12 +284,7 @@ impl Listener {
                     ssl_cfg_taken.as_ref(),
                     this,
                 ) {
-                    Ok(named_pipe) => {
-                        this_ref.listener.set(ListenerType::NamedPipe(
-                            NonNull::new(named_pipe)
-                                .expect("listen returns a non-null heap pointer"),
-                        ));
-                    }
+                    Ok(named_pipe) => this_ref.listener.set(ListenerType::NamedPipe(named_pipe)),
                     Err(e) => {
                         // Surface coded syscall failures the way node:net
                         // does (EADDRINUSE vs EACCES need different caller
@@ -356,9 +342,7 @@ impl Listener {
                 this_ref
                     .handlers
                     .set_listener(Some(this_value.payload_ptr()));
-                this_ref
-                    .this_value
-                    .with_mut(|r| r.set_strong(js_value, cx.global()));
+                this_value.set_js_ref_strong(cx.global());
                 this_ref.poll_ref.ref_(bun_io::js_vm_ctx());
                 // SAFETY: its address does not change; leaves its context in `Drop`.
                 unsafe { bun_jsc::AbortHandle::arm_owner(this, cx.context()) };
@@ -393,8 +377,8 @@ impl Listener {
                 true,
             ),
             pause_on_connect,
-            listener: Cell::new(ListenerType::None),
-            poll_ref: KeepAlive::init(),
+            listener: JsCell::new(ListenerType::None),
+            poll_ref: JsKeepAlive::default(),
             group: uws::SocketGroup::default(),
             secure_ctx: JsCell::new(None),
             strong_data: JsCell::new(Strong::empty()),
@@ -404,13 +388,10 @@ impl Listener {
         }
         .into_js_wrapper(cx.global());
         let js_value = this_value.to_js();
-        let this: *mut Listener = this_value.payload_ptr().as_ptr();
-        // SAFETY: the payload of `this_value`; every field touched through this
-        // borrow is `Cell`/`JsCell` or `&self`.
-        let this_ref = unsafe { &*this };
-        this_ref
-            .group
-            .init(uws::Loop::get(), None, this.cast::<c_void>());
+        let this_ref = this_value.payload_guard();
+        let this: *mut Listener = this_ref.as_ptr();
+        // SAFETY: the wrapper does not move, and it is strong while the listener has connections.
+        let group = unsafe { (this_ref.group).init(uws::Loop::get(), None, this.cast()) };
         // `Listener` is stored inside its wrapper, so LSAN can't trace `loop->data.head →
         // this.group → head_sockets → us_socket_t` once the only pointer into the
         // group lives inside the JS heap. Registering the embedded group as a
@@ -457,53 +438,27 @@ impl Listener {
             UnixOrHost::Unix(hostname_owned)
         };
 
-        let secure_ctx_ptr: Option<*mut uws::SslCtx> =
-            this_ref.secure_ctx.get().as_ref().map(|p| p.as_ptr());
-
-        let mut errno: c_int = 0;
-        let listen_socket: *mut uws_sys::ListenSocket = match &mut connection {
+        let hostz;
+        let target = match &connection {
             UnixOrHost::Host { host, port } => {
-                let hostz = bun_core::ZBox::from_bytes(&host[..]);
-                let host_cstr = hostz.as_zstr().as_cstr();
-                let ls = this_ref.group.listen(
-                    kind,
-                    secure_ctx_ptr,
-                    Some(host_cstr),
-                    *port as c_int,
-                    socket_flags,
-                    size_of::<*mut c_void>() as c_int,
-                    &mut errno,
-                );
-                if !ls.is_null() {
-                    // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-                    if let Some(p) = bun_opaque::opaque_deref_mut(ls).get_local_port() {
-                        *port = p;
-                    }
-                }
-                ls
+                hostz = bun_core::ZBox::from_bytes(&host[..]);
+                uws::ListenTarget::Host(&hostz, *port as c_int)
             }
-            UnixOrHost::Unix(u) => this_ref.group.listen_unix(
-                kind,
-                secure_ctx_ptr,
-                u,
-                socket_flags,
-                size_of::<*mut c_void>() as c_int,
-                &mut errno,
-            ),
-            UnixOrHost::Fd(fd) => {
-                let fd_native = fd.native() as uws_sys::LIBUS_SOCKET_DESCRIPTOR;
-                this_ref.group.listen_fd(
-                    kind,
-                    secure_ctx_ptr,
-                    fd_native,
-                    511,
-                    socket_flags,
-                    size_of::<*mut c_void>() as c_int,
-                    &mut errno,
-                )
-            }
+            UnixOrHost::Unix(u) => uws::ListenTarget::Unix(u),
+            UnixOrHost::Fd(fd) => uws::ListenTarget::Fd {
+                fd: fd.native() as uws_sys::LIBUS_SOCKET_DESCRIPTOR,
+                backlog: 511,
+            },
         };
-        if listen_socket.is_null() {
+        let ssl_ctx = this_ref.secure_ctx.get().as_deref();
+        let mut errno: c_int = 0;
+        // SAFETY: the owner of `group` is what `BunListener` reads.
+        let listen_socket =
+            unsafe { group.listen(kind, ssl_ctx, target, socket_flags, &mut errno) };
+        if let (UnixOrHost::Host { port, .. }, Some(ls)) = (&mut connection, &listen_socket) {
+            *port = ls.get_local_port().unwrap_or(*port);
+        }
+        let Some(owned_socket) = listen_socket else {
             // Note: reshaped for borrowck — extract hostname bytes for error formatting
             let hostname_bytes: &[u8] = match &connection {
                 UnixOrHost::Host { host, .. } => host,
@@ -552,10 +507,9 @@ impl Listener {
                 }
             }
             return Err(cx.global().throw_value(err));
-        }
+        };
 
         this_ref.connection.with_mut(|c| *c = connection);
-        this_ref.listener.set(ListenerType::Uws(listen_socket));
         if !default_data.is_empty() {
             this_ref
                 .strong_data
@@ -572,10 +526,10 @@ impl Listener {
             // then the default context; an asynchronous resolution suspends
             // the handshake until resumeSNI.
             if !this_ref.handlers.on_server_name().is_empty() {
-                // S008: `ListenSocket` is an `opaque_ffi!` ZST - safe deref.
-                bun_opaque::opaque_deref_mut(listen_socket).on_server_name(us_dispatch_server_name);
+                owned_socket.on_server_name(us_dispatch_server_name);
             }
         }
+        this_ref.listener.set(ListenerType::Uws(owned_socket));
 
         // The listener holds the handlers cell in a visited slot; every
         // accepted socket shares the same cell.
@@ -583,9 +537,7 @@ impl Listener {
         this_ref
             .handlers
             .set_listener(Some(this_value.payload_ptr()));
-        this_ref
-            .this_value
-            .with_mut(|r| r.set_strong(js_value, cx.global()));
+        this_value.set_js_ref_strong(cx.global());
         this_ref.poll_ref.ref_(bun_io::js_vm_ctx());
         // SAFETY: its address does not change; leaves its context in `Drop`.
         unsafe { bun_jsc::AbortHandle::arm_owner(this, cx.context()) };
@@ -593,11 +545,10 @@ impl Listener {
         Ok(js_value)
     }
 
-    // `OWNED_PROTOS` stays unset: accepted sockets clone the listener's `protos`.
     fn accepted_socket_flags(&self) -> SocketFlags {
         let mut flags = SocketFlags::empty();
         // Also what the context in use was built with: `tls.secureContext` need not come with the options again.
-        let ctx = self.secure_ctx.get().as_ref().map(|ctx| ctx.as_ptr());
+        let ctx = self.secure_ctx.get().as_deref();
         flags.set(
             SocketFlags::REJECT_UNAUTHORIZED,
             self.reject_unauthorized || crate::socket::server_ctx_rejects_unauthorized(ctx),
@@ -606,69 +557,24 @@ impl Listener {
         flags
     }
 
-    #[cfg(windows)]
-    pub(crate) fn on_name_pipe_created<const SSL: bool>(
-        listener: &Listener,
-    ) -> bun_ptr::ThisPtr<NewSocket<SSL>> {
-        debug_assert!(SSL == listener.ssl);
-
-        let this_socket = NewSocket::<SSL>::new(NewSocket::<SSL> {
-            ref_count: bun_ptr::RefCount::init(),
-            handlers: JsCell::new(Some(Rc::clone(&listener.handlers))),
-            socket: Cell::new(uws::NewSocketHandler::<SSL>::DETACHED),
-            protos: JsCell::new(listener.protos.clone()),
-            // `protos` is `Option<Box<[u8]>>` so we clone the listener's slice.
-            flags: Cell::new(listener.accepted_socket_flags()),
-            owned_ssl_ctx: JsCell::new(None),
-            this_value: JsCell::new(jsc::JsRef::empty()),
-            poll_ref: KeepAlive::init(),
-            ref_pollref_on_connect: Cell::new(true),
-            connection: JsCell::new(None),
-            local_binding: JsCell::new(None),
-            server_name: JsCell::new(None),
-            buffered_data_for_node_net: Default::default(),
-            bytes_written: Cell::new(0),
-            native_callback: JsCell::new(crate::socket::NativeCallbacks::None),
-            twin: JsCell::new(None),
-            verify_error: JsCell::new(None),
-            latest_session: Cell::new(None),
-        });
-        let s = this_socket;
-        s.ref_();
-        // See `on_create`: each accepted named-pipe connection holds the loop
-        // on its own so `conn.unref()` is meaningful.
-        s.poll_ref.ref_(bun_io::js_vm_ctx());
-        if let Some(default_data) = listener.strong_data.get().get() {
-            let global = listener.handlers.global_object;
-            NewSocket::<SSL>::data_set_cached(s.get_this_value(&global), &global, default_data);
-        }
-        s
-    }
-
-    /// Called from `BunListener::on_open` (uws dispatch) for every accepted socket.
-    /// Allocates the `NewSocket` wrapper, stashes it in the socket ext, then
-    /// re-stamps the kind to `.bun_socket_{tcp,tls}` so subsequent events route
-    /// straight to `BunSocket` (the listener arm only fires once per accept).
-    pub(crate) fn on_create<const SSL: bool>(
-        listener: &Listener,
-        socket: uws::NewSocketHandler<SSL>,
-    ) -> bun_ptr::ThisPtr<NewSocket<SSL>> {
+    /// The wrapper of an accepted socket or pipe.
+    pub(crate) fn on_create<const SSL: bool>(listener: &Listener) -> RefPtr<NewSocket<SSL>> {
         jsc::mark_binding!();
         log!("onCreate");
 
         debug_assert!(SSL == listener.ssl);
 
-        let this_socket = NewSocket::<SSL>::new(NewSocket::<SSL> {
+        let s = RefPtr::new(NewSocket::<SSL> {
             ref_count: bun_ptr::RefCount::init(),
             handlers: JsCell::new(Some(Rc::clone(&listener.handlers))),
-            socket: Cell::new(socket),
+            socket: Default::default(),
             protos: JsCell::new(listener.protos.clone()),
             // `protos` is `Option<Box<[u8]>>` so each accepted socket clones
             // the listener's slice; one small allocation per accept.
             flags: Cell::new(listener.accepted_socket_flags()),
             owned_ssl_ctx: JsCell::new(None),
             this_value: JsCell::new(jsc::JsRef::empty()),
-            poll_ref: KeepAlive::init(),
+            poll_ref: JsKeepAlive::default(),
             ref_pollref_on_connect: Cell::new(true),
             connection: JsCell::new(None),
             local_binding: JsCell::new(None),
@@ -676,12 +582,10 @@ impl Listener {
             buffered_data_for_node_net: Default::default(),
             bytes_written: Cell::new(0),
             native_callback: JsCell::new(crate::socket::NativeCallbacks::None),
-            twin: JsCell::new(None),
+            twin: uws::SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
-            latest_session: Cell::new(None),
+            latest_session: JsCell::new(None),
         });
-        let s = this_socket;
-        s.ref_();
         // Each accepted socket holds the event loop on its own (same as a
         // client socket after `connect_finish`), so `conn.unref()` works and
         // `server.unref()`/`server.close()` don't tear out live connections'
@@ -692,20 +596,7 @@ impl Listener {
             let global = listener.handlers.global_object;
             NewSocket::<SSL>::data_set_cached(s.get_this_value(&global), &global, default_data);
         }
-        if let Some(ctx) = socket.ext::<*mut c_void>() {
-            // SAFETY: ext storage is at least pointer-sized; we stash *mut NewSocket<SSL>
-            unsafe { *ctx = this_socket.as_ptr().cast::<c_void>() };
-        }
-        if let uws::InternalSocket::Connected(s) = socket.socket {
-            // S008: `us_socket_t` is an `opaque_ffi!` ZST — safe deref.
-            bun_opaque::opaque_deref_mut(s).set_kind(if SSL {
-                uws_sys::SocketKind::BunSocketTls
-            } else {
-                uws_sys::SocketKind::BunSocketTcp
-            });
-        }
-        socket.set_timeout(120);
-        this_socket
+        s
     }
 
     pub(crate) fn add_server_name<'a>(
@@ -730,12 +621,11 @@ impl Listener {
         if bun_core::strings::contains_char(server_name_bytes, 0) {
             return Ok(());
         }
-        let server_name_z = bun_core::ZBox::from_bytes(server_name_bytes);
-        let server_name = server_name_z.as_zstr().as_cstr();
+        let server_name = bun_core::ZBox::from_bytes(server_name_bytes);
 
-        let ListenerType::Uws(ls) = this.listener.get() else {
+        if !matches!(this.listener.get(), ListenerType::Uws(_)) {
             return Ok(());
-        };
+        }
 
         // Both real callers (node:tls addContext, node:net) pass a native
         // SecureContext; enforcement policy stays server-level, like Node's.
@@ -769,11 +659,12 @@ impl Listener {
             return Ok(());
         };
 
-        super::socket_body::install_sni_alpn_selector(sni_ctx.as_ptr());
+        super::socket_body::install_alpn_selector(&sni_ctx);
 
         // The C SNI tree SSL_CTX_up_ref()s; ours drops here.
-        // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-        bun_opaque::opaque_deref_mut(ls).add_server_name(server_name, sni_ctx.as_ptr());
+        if let ListenerType::Uws(ls) = this.listener.get() {
+            ls.add_server_name(&server_name, &sni_ctx);
+        }
 
         Ok(())
     }
@@ -816,24 +707,11 @@ impl Listener {
             self.this_value.with_mut(|r| r.downgrade());
             self.strong_data
                 .with_mut(|s| s.clear_without_deallocation());
-        } else if force_close {
+        }
+        drop(listener);
+        if force_close && connections != 0 {
             self.group.close_all();
         }
-
-        match listener {
-            // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-            ListenerType::Uws(socket) => bun_opaque::opaque_deref_mut(socket).close(),
-            #[cfg(windows)]
-            ListenerType::NamedPipe(named_pipe) => {
-                // SAFETY: named_pipe is the unique owner; close_pipe_and_deinit
-                // schedules the libuv close → on_pipe_closed → deinit chain.
-                unsafe {
-                    WindowsNamedPipeListeningContext::close_pipe_and_deinit(named_pipe.as_ptr())
-                };
-            }
-            ListenerType::None => {}
-        }
-
         self.secure_ctx.set(None);
     }
 
@@ -847,8 +725,7 @@ impl Listener {
         if path.is_empty() || path[0] == 0 {
             return;
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let _ = bun_sys::unlink(bun_paths::resolve_path::z(path, &mut buf));
+        let _ = bun_sys::unlink(&bun_paths::Path::from(path));
     }
 
     pub(crate) fn get_unix(&self) -> Option<&[u8]> {
@@ -875,14 +752,12 @@ impl Listener {
     pub(crate) fn get_fd<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         let fd = match self.listener.get() {
             ListenerType::Uws(uws_listener) => {
-                // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-                let socket = bun_opaque::opaque_deref_mut(uws_listener).socket::<false>();
                 // On Windows the listening socket fd is a system-kind SOCKET
                 // handle; routing it through `.uv()` panics for anything but
                 // stdio. The sys_jsc helper branches on kind
                 // (system→u64, uv→i32, posix→i32).
                 use bun_sys_jsc::FdJsc as _;
-                socket.fd().to_js_without_making_lib_uv_owned()
+                uws_listener.fd().to_js_without_making_lib_uv_owned()
             }
             _ => JSValue::js_number(-1.0),
         };
@@ -894,8 +769,7 @@ impl Listener {
             return;
         }
         self.poll_ref.ref_(bun_io::js_vm_ctx());
-        self.this_value
-            .with_mut(|r| r.set_strong(this_value.to_js(), cx.global()));
+        this_value.set_js_ref_strong(cx.global());
     }
 
     pub(crate) fn unref(&self) {
@@ -912,8 +786,8 @@ impl Listener {
     /// `Bun.connect`, and node:net's dial (which hands in the socket it already made).
     pub(crate) fn connect_inner(
         cx: &bun_jsc::JsThread<'_>,
-        prev_maybe_tcp: Option<*mut TCPSocket>,
-        prev_maybe_tls: Option<*mut TLSSocket>,
+        prev_maybe_tcp: Option<&RefPtr<TCPSocket>>,
+        prev_maybe_tls: Option<&RefPtr<TLSSocket>>,
         opts: JSValue,
     ) -> JsResult<JSValue> {
         // What script of a disposed `Bun.ModuleGraph` opens is closed at once and reports nothing.
@@ -1001,7 +875,7 @@ impl Listener {
         let mut connection = connection;
         #[cfg(windows)]
         {
-            use crate::socket::windows_named_pipe_context::SocketType as PipeSocketType;
+            use crate::socket::windows_named_pipe_context::OwnedSocket;
             use bun_sys::FdExt as _;
 
             let mut buf = bun_paths::path_buffer_pool::get();
@@ -1052,9 +926,8 @@ impl Listener {
                 handlers.set_promise(cx.global(), promise_value);
 
                 if ssl_enabled {
-                    let tls: bun_ptr::ThisPtr<TLSSocket> = if let Some(prev_ptr) = prev_maybe_tls {
-                        // SAFETY: caller passes a live TLSSocket, owned by its JS wrapper.
-                        let prev = unsafe { bun_ptr::ThisPtr::new(prev_ptr) };
+                    let tls = if let Some(prev) = prev_maybe_tls {
+                        let prev = prev.clone();
                         debug_assert!(!prev.this_value.get().is_empty());
                         prev.set_handlers(cx.global(), Some(Rc::clone(&handlers)));
                         debug_assert!(matches!(
@@ -1065,19 +938,16 @@ impl Listener {
                         // when sockets are reused for reconnection (common with MongoDB driver)
                         prev.connection.set(Some(connection));
                         prev.local_binding.set(local_binding.clone());
-                        if prev.flags.get().contains(SocketFlags::OWNED_PROTOS) {
-                            prev.protos.set(None);
-                        }
                         prev.protos
                             .set(ssl_taken.as_mut().and_then(|s| s.take_protos()));
                         prev.server_name
                             .set(ssl_taken.as_mut().and_then(|s| s.take_server_name()));
                         prev
                     } else {
-                        TLSSocket::new(TLSSocket {
+                        RefPtr::new(TLSSocket {
                             ref_count: bun_ptr::RefCount::init(),
                             handlers: JsCell::new(Some(Rc::clone(&handlers))),
-                            socket: Cell::new(uws::NewSocketHandler::<true>::DETACHED),
+                            socket: Default::default(),
                             connection: JsCell::new(Some(connection)),
                             local_binding: JsCell::new(local_binding.clone()),
                             protos: JsCell::new(ssl_taken.as_mut().and_then(|s| s.take_protos())),
@@ -1087,73 +957,59 @@ impl Listener {
                             owned_ssl_ctx: JsCell::new(None),
                             flags: Cell::new(SocketFlags::default()),
                             this_value: JsCell::new(jsc::JsRef::empty()),
-                            poll_ref: KeepAlive::init(),
+                            poll_ref: JsKeepAlive::default(),
                             ref_pollref_on_connect: Cell::new(true),
                             buffered_data_for_node_net: Default::default(),
                             bytes_written: Cell::new(0),
                             native_callback: JsCell::new(crate::socket::NativeCallbacks::None),
-                            twin: JsCell::new(None),
+                            twin: uws::SocketOwnerRef::new(None),
                             verify_error: JsCell::new(None),
-                            latest_session: Cell::new(None),
+                            latest_session: JsCell::new(None),
                         })
                     };
-                    let tls_ref = tls;
-                    tls_ref.reset_client_tls_flags(crate::socket::resolve_reject_unauthorized(
+                    tls.reset_client_tls_flags(crate::socket::resolve_reject_unauthorized(
                         vm,
                         ssl_taken.as_ref(),
                         false,
                     ));
-                    tls_ref.update_flags(|f| {
+                    tls.update_flags(|f| {
                         f.set(
                             SocketFlags::PAUSE_ON_CONNECT,
                             socket_config.pause_on_connect,
                         )
                     });
                     TLSSocket::data_set_cached(
-                        tls_ref.this_value_for_connect(cx.global()),
+                        tls.this_value_for_connect(cx.global()),
                         cx.global(),
                         default_data,
                     );
-                    tls_ref.poll_ref.ref_(bun_io::js_vm_ctx());
-                    tls_ref.ref_();
+                    tls.poll_ref.ref_(bun_io::js_vm_ctx());
 
                     let ctx_for_pipe = owned_ssl_ctx.take();
                     // Note: re-borrow connection from the socket field — `connection`
                     // was moved into `tls` above.
-                    let named_pipe_result = match tls_ref.connection.get().as_ref().unwrap() {
-                        UnixOrHost::Unix(_) => WindowsNamedPipeContext::connect(
-                            cx,
-                            &buf[..pipe_name_len.unwrap()],
-                            ssl_taken.take(),
-                            ctx_for_pipe,
-                            PipeSocketType::Tls(tls_ref),
-                        ),
+                    match tls.connection.get().as_ref().unwrap() {
+                        UnixOrHost::Unix(_) => {
+                            WindowsNamedPipeContext::connect(
+                                cx,
+                                &buf[..pipe_name_len.unwrap()],
+                                ssl_taken.take(),
+                                ctx_for_pipe,
+                                OwnedSocket::tls(tls.clone()),
+                            );
+                        }
                         UnixOrHost::Fd(fd) => WindowsNamedPipeContext::open(
                             cx,
                             *fd,
                             ssl_taken.take(),
                             ctx_for_pipe,
-                            PipeSocketType::Tls(tls_ref),
+                            OwnedSocket::tls(tls.clone()),
                         ),
                         _ => unreachable!(),
-                    };
-                    let named_pipe = match named_pipe_result {
-                        Ok(p) => p,
-                        Err(_) => {
-                            // The context's guard already ran `handle_connect_error`
-                            // on the still-detached socket, which releases nothing.
-                            // Balance the attempt `tls_ref.ref_()` above.
-                            TLSSocket::deref(&tls_ref);
-                            return Ok(promise_value);
-                        }
-                    };
-                    tls_ref.socket.set(uws::NewSocketHandler {
-                        socket: uws::InternalSocket::Pipe(named_pipe.cast()),
-                    });
+                    }
                 } else {
-                    let tcp: bun_ptr::ThisPtr<TCPSocket> = if let Some(prev_ptr) = prev_maybe_tcp {
-                        // SAFETY: caller passes a live TCPSocket, owned by its JS wrapper.
-                        let prev = unsafe { bun_ptr::ThisPtr::new(prev_ptr) };
+                    let tcp = if let Some(prev) = prev_maybe_tcp {
+                        let prev = prev.clone();
                         debug_assert!(!prev.this_value.get().is_empty());
                         prev.set_handlers(cx.global(), Some(Rc::clone(&handlers)));
                         debug_assert!(matches!(
@@ -1170,10 +1026,10 @@ impl Listener {
                         debug_assert!(prev.server_name.get().is_none());
                         prev
                     } else {
-                        TCPSocket::new(TCPSocket {
+                        RefPtr::new(TCPSocket {
                             ref_count: bun_ptr::RefCount::init(),
                             handlers: JsCell::new(Some(Rc::clone(&handlers))),
-                            socket: Cell::new(uws::NewSocketHandler::<false>::DETACHED),
+                            socket: Default::default(),
                             connection: JsCell::new(Some(connection)),
                             local_binding: JsCell::new(local_binding.clone()),
                             protos: JsCell::new(None),
@@ -1181,59 +1037,48 @@ impl Listener {
                             owned_ssl_ctx: JsCell::new(None),
                             flags: Cell::new(SocketFlags::default()),
                             this_value: JsCell::new(jsc::JsRef::empty()),
-                            poll_ref: KeepAlive::init(),
+                            poll_ref: JsKeepAlive::default(),
                             ref_pollref_on_connect: Cell::new(true),
                             buffered_data_for_node_net: Default::default(),
                             bytes_written: Cell::new(0),
                             native_callback: JsCell::new(crate::socket::NativeCallbacks::None),
-                            twin: JsCell::new(None),
+                            twin: uws::SocketOwnerRef::new(None),
                             verify_error: JsCell::new(None),
-                            latest_session: Cell::new(None),
+                            latest_session: JsCell::new(None),
                         })
                     };
-                    let tcp_ref = tcp;
-                    tcp_ref.update_flags(|f| {
+                    tcp.update_flags(|f| {
                         f.set(
                             SocketFlags::PAUSE_ON_CONNECT,
                             socket_config.pause_on_connect,
                         )
                     });
-                    tcp_ref.ref_();
                     TCPSocket::data_set_cached(
-                        tcp_ref.this_value_for_connect(cx.global()),
+                        tcp.this_value_for_connect(cx.global()),
                         cx.global(),
                         default_data,
                     );
-                    tcp_ref.poll_ref.ref_(bun_io::js_vm_ctx());
+                    tcp.poll_ref.ref_(bun_io::js_vm_ctx());
 
-                    let named_pipe_result = match tcp_ref.connection.get().as_ref().unwrap() {
-                        UnixOrHost::Unix(_) => WindowsNamedPipeContext::connect(
-                            cx,
-                            &buf[..pipe_name_len.unwrap()],
-                            None,
-                            None,
-                            PipeSocketType::Tcp(tcp_ref),
-                        ),
+                    match tcp.connection.get().as_ref().unwrap() {
+                        UnixOrHost::Unix(_) => {
+                            WindowsNamedPipeContext::connect(
+                                cx,
+                                &buf[..pipe_name_len.unwrap()],
+                                None,
+                                None,
+                                OwnedSocket::tcp(tcp.clone()),
+                            );
+                        }
                         UnixOrHost::Fd(fd) => WindowsNamedPipeContext::open(
                             cx,
                             *fd,
                             None,
                             None,
-                            PipeSocketType::Tcp(tcp_ref),
+                            OwnedSocket::tcp(tcp.clone()),
                         ),
                         _ => unreachable!(),
-                    };
-                    let named_pipe = match named_pipe_result {
-                        Ok(p) => p,
-                        Err(_) => {
-                            // Balance the attempt `tcp_ref.ref_()` above; see the TLS arm.
-                            TCPSocket::deref(&tcp_ref);
-                            return Ok(promise_value);
-                        }
-                    };
-                    tcp_ref.socket.set(uws::NewSocketHandler {
-                        socket: uws::InternalSocket::Pipe(named_pipe.cast()),
-                    });
+                    }
                 }
                 return Ok(promise_value);
             }
@@ -1310,7 +1155,7 @@ impl Listener {
 
     pub(crate) fn getsockname(&self, cx: &mut JsScope<'_>, out: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
-        let ListenerType::Uws(socket) = self.listener.get() else {
+        let ListenerType::Uws(socket_ref) = self.listener.get() else {
             return Ok(());
         };
 
@@ -1321,8 +1166,6 @@ impl Listener {
 
         let mut buf = [0u8; 64];
         let mut text_buf = [0u8; 512];
-        // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-        let socket_ref = bun_opaque::opaque_deref_mut(socket);
         let address_bytes: &[u8] = match socket_ref.get_local_address(&mut buf) {
             Ok(b) => b,
             Err(_) => return Ok(()),
@@ -1372,24 +1215,10 @@ impl Drop for Listener {
         let this = &*self;
         log!("finalize");
         this.abort_handle.leave();
-        match this.listener.replace(ListenerType::None) {
-            ListenerType::Uws(socket) => {
-                this.unlink_unix_socket_path();
-                // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-                bun_opaque::opaque_deref_mut(socket).close();
-            }
-            #[cfg(windows)]
-            ListenerType::NamedPipe(named_pipe) => {
-                // SAFETY: named_pipe is the unique owner; close_pipe_and_deinit
-                // schedules the libuv close → on_pipe_closed → deinit chain.
-                unsafe {
-                    WindowsNamedPipeListeningContext::close_pipe_and_deinit(named_pipe.as_ptr())
-                };
-            }
-            ListenerType::None => {}
+        if matches!(this.listener.get(), ListenerType::Uws(_)) {
+            this.unlink_unix_socket_path();
         }
-        this.this_value.with_mut(|r| r.finalize());
-        this.poll_ref.unref(bun_io::js_vm_ctx());
+        this.listener.set(ListenerType::None);
 
         // Before force-closing: an accepted socket's `on_close` must not release this listener's refs a second time.
         this.handlers.set_listener(None);
@@ -1400,15 +1229,13 @@ impl Drop for Listener {
             (&raw const this.group).cast::<c_void>(),
             size_of::<uws::SocketGroup>(),
         );
-        // SAFETY: zeroed or init'd in listen(); not concurrently walked.
-        unsafe { uws::SocketGroup::destroy(&raw const this.group) };
     }
 }
 
 // Note: hoisted from the body of connect_inner; dispatched via const generic.
 fn connect_finish<const IS_SSL: bool>(
     cx: &bun_jsc::JsThread<'_>,
-    maybe_previous: Option<*mut NewSocket<IS_SSL>>,
+    maybe_previous: Option<&RefPtr<NewSocket<IS_SSL>>>,
     handlers: Rc<Handlers>,
     connection: UnixOrHost,
     local_binding: Option<(Box<[u8]>, u16)>,
@@ -1421,9 +1248,9 @@ fn connect_finish<const IS_SSL: bool>(
     promise_value: JSValue,
 ) -> JsResult<JSValue> {
     let vm = handlers.vm;
-    let socket: bun_ptr::ThisPtr<NewSocket<IS_SSL>> = if let Some(prev_ptr) = maybe_previous {
-        // SAFETY: caller passes a live NewSocket<IS_SSL>, owned by its JS wrapper.
-        let prev = unsafe { bun_ptr::ThisPtr::new(prev_ptr) };
+    // Either the caller's JS-owned socket (reconnect) or a fresh one.
+    let socket_ref = if let Some(prev) = maybe_previous {
+        let prev = prev.clone();
         debug_assert!(prev.this_value.get().is_not_empty());
         // `node:net` allows `socket.connect()` on an already-connected /
         // still-connecting socket. Close the previous native socket before
@@ -1439,19 +1266,16 @@ fn connect_finish<const IS_SSL: bool>(
         // when sockets are reused for reconnection (common with MongoDB driver)
         prev.connection.set(Some(connection));
         prev.local_binding.set(local_binding);
-        if prev.flags.get().contains(SocketFlags::OWNED_PROTOS) {
-            prev.protos.set(None); // drop old Box
-        }
         prev.protos.set(ssl.as_mut().and_then(|s| s.take_protos()));
         prev.server_name
             .set(ssl.as_mut().and_then(|s| s.take_server_name()));
         prev.owned_ssl_ctx.set(owned_ssl_ctx);
         prev
     } else {
-        NewSocket::<IS_SSL>::new(NewSocket::<IS_SSL> {
+        RefPtr::new(NewSocket::<IS_SSL> {
             ref_count: bun_ptr::RefCount::init(),
             handlers: JsCell::new(Some(handlers)),
-            socket: Cell::new(uws::NewSocketHandler::<IS_SSL>::DETACHED),
+            socket: Default::default(),
             connection: JsCell::new(Some(connection)),
             local_binding: JsCell::new(local_binding),
             protos: JsCell::new(ssl.as_mut().and_then(|s| s.take_protos())),
@@ -1459,19 +1283,16 @@ fn connect_finish<const IS_SSL: bool>(
             owned_ssl_ctx: JsCell::new(owned_ssl_ctx),
             flags: Cell::new(SocketFlags::default()),
             this_value: JsCell::new(jsc::JsRef::empty()),
-            poll_ref: KeepAlive::init(),
+            poll_ref: JsKeepAlive::default(),
             ref_pollref_on_connect: Cell::new(true),
             buffered_data_for_node_net: Default::default(),
             bytes_written: Cell::new(0),
             native_callback: JsCell::new(crate::socket::NativeCallbacks::None),
-            twin: JsCell::new(None),
+            twin: uws::SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
-            latest_session: Cell::new(None),
+            latest_session: JsCell::new(None),
         })
     };
-    // Either the caller's JS-owned socket (reconnect) or the fresh one above.
-    let socket_ref = socket;
-    socket_ref.ref_();
     NewSocket::<IS_SSL>::data_set_cached(
         socket_ref.this_value_for_connect(cx.global()),
         cx.global(),
@@ -1486,8 +1307,6 @@ fn connect_finish<const IS_SSL: bool>(
     });
     // Held for the connect attempt regardless of `ref_pollref_on_connect`; `on_open` applies that.
     socket_ref.poll_ref.ref_(bun_io::js_vm_ctx());
-    // Note: `do_connect` reads `self.connection` directly so no second
-    // borrow is needed here.
     // An already-open fd socket runs `on_open` synchronously; what settling
     // the connect promise there left pending is not a connect failure.
     let opened_err = match socket_ref.do_connect(cx.context()) {
@@ -1541,16 +1360,10 @@ fn connect_finish<const IS_SSL: bool>(
                     bun_sys::SystemErrno::ECONNREFUSED as c_int
                 }
             };
-            {
-                let this = socket;
-                let handled = NewSocket::<IS_SSL>::handle_connect_error(this, errno, 0);
-                // Balance the unconditional `socket_ref.ref_()` above.
-                NewSocket::deref(&this);
-                // A `connectError` handler that threw on this synchronous failure
-                // throws from `connect()`.
-                handled?;
-                return Ok(promise_value);
-            }
+            socket_ref.socket.detach();
+            // What `connectError` throws on this synchronous failure throws from `connect()`.
+            socket_ref.handle_connect_error(errno, 0)?;
+            return Ok(promise_value);
         }
     };
 
@@ -1573,14 +1386,13 @@ pub(crate) fn set_secure_context(handle: Option<&Listener>, context: Option<&Sec
     let ctx = secure_context.ctx.clone();
     match this.listener.get() {
         ListenerType::Uws(ls) => {
-            // S008: `ListenSocket` is an `opaque_ffi!` ZST — safe deref.
-            bun_opaque::opaque_deref_mut(ls).set_default_ssl_ctx(&ctx);
+            ls.set_default_ssl_ctx(&ctx);
             this.secure_ctx.set(Some(ctx));
         }
         #[cfg(windows)]
         ListenerType::NamedPipe(pipe) => {
             // SAFETY: the pipe context is live while `this.listener` holds it.
-            unsafe { pipe.as_ref() }.ctx.set(Some(ctx));
+            unsafe { pipe.0.as_ref() }.ctx.set(Some(ctx));
         }
         ListenerType::None => {}
     }
@@ -1588,16 +1400,17 @@ pub(crate) fn set_secure_context(handle: Option<&Listener>, context: Option<&Sec
 
 #[cfg(windows)]
 fn is_valid_pipe_name(pipe_name: &[u8]) -> bool {
+    use bun_paths::is_sep;
     // check for valid pipe names
     // at minimum we need to have \\.\pipe\ or \\?\pipe\ + 1 char that is not a separator
     pipe_name.len() > 9
-        && node_path::is_sep_windows_t::<u8>(pipe_name[0])
-        && node_path::is_sep_windows_t::<u8>(pipe_name[1])
+        && is_sep(pipe_name[0])
+        && is_sep(pipe_name[1])
         && (pipe_name[2] == b'.' || pipe_name[2] == b'?')
-        && node_path::is_sep_windows_t::<u8>(pipe_name[3])
+        && is_sep(pipe_name[3])
         && strings::eql(&pipe_name[4..8], b"pipe")
-        && node_path::is_sep_windows_t::<u8>(pipe_name[8])
-        && !node_path::is_sep_windows_t::<u8>(pipe_name[9])
+        && is_sep(pipe_name[8])
+        && !is_sep(pipe_name[9])
 }
 
 #[cfg(windows)]
@@ -1618,7 +1431,7 @@ pub(crate) struct WindowsNamedPipeListeningContext {
     pub(crate) uv_pipe: uv::Pipe,
     /// BACKREF: the parent `Listener` allocated this context in
     /// `listen_named_pipe` and outlives it (cleared to `None` in
-    /// `close_pipe_and_deinit` before the listener is torn down). `BackRef`
+    /// `ListeningPipe::drop` before the listener is torn down). `BackRef`
     /// centralises the safe deref so call sites don't open-code a raw
     /// `NonNull::as_ref`.
     pub(crate) listener: Option<bun_ptr::BackRef<Listener>>,
@@ -1628,6 +1441,29 @@ pub(crate) struct WindowsNamedPipeListeningContext {
     pub(crate) vm: &'static VirtualMachine,
     /// Every accept wraps its pipe with this context.
     pub ctx: JsCell<Option<boring_sys::OwnedSslCtx>>,
+}
+
+/// A context whose pipe is on the loop, so it is freed once libuv has closed the pipe.
+#[cfg(windows)]
+pub(crate) struct ListeningPipe(NonNull<WindowsNamedPipeListeningContext>);
+
+#[cfg(windows)]
+impl Drop for ListeningPipe {
+    fn drop(&mut self) {
+        extern "C" fn on_closed(pipe: *mut uv::Pipe) {
+            // SAFETY: `data` is the box `listen` leaked, and libuv is done with it.
+            unsafe {
+                bun_core::heap::destroy((*pipe).data.cast::<WindowsNamedPipeListeningContext>())
+            };
+        }
+        let this = self.0.as_ptr();
+        // SAFETY: live until `on_closed` runs.
+        unsafe {
+            (*this).listener = None;
+            (*this).uv_pipe.data = this.cast::<c_void>();
+            (*this).uv_pipe.close(on_closed);
+        }
+    }
 }
 
 /// `c_int`: raw libuv return code so JS `err.errno` is the platform-correct UV value.
@@ -1642,7 +1478,7 @@ impl WindowsNamedPipeListeningContext {
     fn on_client_connect(this: *mut Self, status: uv::ReturnCode) {
         // SAFETY: `this` is the `data` pointer libuv hands back; it was set to a
         // live heap `WindowsNamedPipeListeningContext` in `listen_named_pipe`.
-        // Shared borrow — `on_name_pipe_created` re-enters JS; the one `&mut`
+        // Shared borrow — `on_create` re-enters JS; the one `&mut`
         // (the `uv_pipe` field) is taken through the root pointer below.
         let this_ref = unsafe { &*this };
         if status != uv::ReturnCode::ZERO || this_ref.listener.is_none() {
@@ -1654,13 +1490,13 @@ impl WindowsNamedPipeListeningContext {
         let listener: &Listener = listener_ref.get();
         // An accepted pipe is the listening script's.
         let entered = this_ref.vm.enter_context(listener.context);
-        use crate::socket::windows_named_pipe_context::SocketType as PipeSocketType;
+        use crate::socket::windows_named_pipe_context::OwnedSocket;
         // Owned for the whole accept: JS below can replace the slot through setSecureContext().
         let ssl_ctx = this_ref.ctx.get().clone();
-        let socket: PipeSocketType = if ssl_ctx.is_some() {
-            PipeSocketType::Tls(Listener::on_name_pipe_created::<true>(listener))
+        let socket: OwnedSocket = if ssl_ctx.is_some() {
+            OwnedSocket::tls(Listener::on_create::<true>(listener))
         } else {
-            PipeSocketType::Tcp(Listener::on_name_pipe_created::<false>(listener))
+            OwnedSocket::tcp(Listener::on_create::<false>(listener))
         };
 
         let client = WindowsNamedPipeContext::create(
@@ -1668,23 +1504,14 @@ impl WindowsNamedPipeListeningContext {
             socket,
         );
 
-        // SAFETY: `client` was just heap-allocated by `create()`; exclusive
-        // here. The `&mut` to `uv_pipe` comes from the root pointer, scoped to
-        // this call — `this_ref` (shared) never touches `uv_pipe`.
-        let result = unsafe {
-            (*client)
-                .named_pipe
-                .get_accepted_by(&mut (*this).uv_pipe, ssl_ctx.as_ref())
-        };
-        if result.is_err() {
+        // SAFETY: from the root pointer, and `this_ref` (shared) never touches `uv_pipe`.
+        let server = unsafe { &mut (*this).uv_pipe };
+        if (client.named_pipe)
+            .get_accepted_by(server, ssl_ctx.as_ref())
+            .is_err()
+        {
             // connection dropped
-            // Release the only ref, which goes 1→0 → schedule_deinit → next-tick free. The
-            // deferred path is required because `get_accepted_by` may have already `uv_pipe_init`'d
-            // the client's inner handle on the loop; freeing the backing storage in-callback
-            // before `uv_close` completes is the exact pattern libuv forbids.
-            // SAFETY: `client` was just allocated via `WindowsNamedPipeContext::create`
-            // with refcount==1; releasing the only ref schedules deinit.
-            unsafe { WindowsNamedPipeContext::deref(client) };
+            client.self_ref.set(None);
         }
     }
 
@@ -1700,105 +1527,51 @@ impl WindowsNamedPipeListeningContext {
         Self::on_client_connect(this, status);
     }
 
-    /// `uv_close_cb` trampoline. Only ever invoked by libuv (coerces to the
-    /// `uv_close_cb` fn-pointer type at the `Pipe::close` call site); body
-    /// wraps its deref explicitly.
-    extern "C" fn on_pipe_closed(pipe: *mut uv::Pipe) {
-        // SAFETY: `pipe.data` was set to `this` in `close_pipe_and_deinit`.
-        let this = unsafe { (*pipe).data.cast::<WindowsNamedPipeListeningContext>() };
-        Self::deinit(this);
-    }
-
-    /// # Safety
-    /// `this` must be the unique owner (the `ListenerType::NamedPipe` slot was
-    /// already cleared by the caller).
-    unsafe fn close_pipe_and_deinit(this: *mut Self) {
-        // SAFETY: caller contract — `this` is a live heap allocation.
-        unsafe {
-            (*this).listener = None;
-            (*this).uv_pipe.data = this.cast::<c_void>();
-            (*this).uv_pipe.close(Self::on_pipe_closed);
-        }
-    }
-
     fn listen(
         global_this: &JSGlobalObject,
         path: &[u8],
         backlog: i32,
         ssl_config: Option<&SSLConfig>,
         listener: *mut Listener,
-    ) -> Result<*mut WindowsNamedPipeListeningContext, ListenPipeError> {
+    ) -> Result<ListeningPipe, ListenPipeError> {
+        let ctx = match ssl_config {
+            Some(ssl_options) => {
+                boringssl::load();
+
+                let ctx_opts = ssl_options.as_usockets();
+                let mut err = uws::create_bun_socket_error_t::none;
+                // Create SSL context using uSockets to match behavior of node.js
+                let ctx = ctx_opts.create_ssl_context_with_digest(&ctx_opts.digest(), &mut err);
+                Some(ctx.ok_or(ListenPipeError::Other(crate::Error::InvalidOptions))?)
+            }
+            None => None,
+        };
+
         // Heap-allocate at the final address so libuv can
         // store a pointer back into `uv_pipe`.
-        let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipeListeningContext {
+        let mut owned = bun_ptr::AliasableBox::new(WindowsNamedPipeListeningContext {
             uv_pipe: bun_core::ffi::zeroed(),
             listener: NonNull::new(listener).map(bun_ptr::BackRef::from),
             global_this: GlobalRef::from(global_this),
             vm: global_this.bun_vm(),
-            ctx: JsCell::new(None),
-        }));
-        // Cleanup guard: once the uv pipe handle is registered with the loop it must be closed via
-        // uv_close; before that point we can free the struct directly. `deinit()` also
-        // frees the SSL context if one was created. State `.1` flips once `uv_pipe_init`
-        // succeeds; disarmed via `into_inner` on success.
-        let mut cleanup = scopeguard::guard((this, false), |(this, pipe_initialized)| {
-            if pipe_initialized {
-                // SAFETY: pipe is registered with the loop; close → on_pipe_closed → deinit.
-                unsafe { Self::close_pipe_and_deinit(this) };
-            } else {
-                Self::deinit(this);
-            }
+            ctx: JsCell::new(ctx),
         });
+        let this = owned.as_ptr();
 
-        if let Some(ssl_options) = ssl_config {
-            boringssl::load();
-
-            let ctx_opts = ssl_options.as_usockets();
-            let mut err = uws::create_bun_socket_error_t::none;
-            // Create SSL context using uSockets to match behavior of node.js
-            match ctx_opts.create_ssl_context_with_digest(&ctx_opts.digest(), &mut err) {
-                // SAFETY: `this` was just allocated above; scoped field write.
-                Some(ctx) => unsafe {
-                    (*this).ctx.set(Some(ctx));
-                },
-                None => return Err(ListenPipeError::Other(crate::Error::InvalidOptions)),
-            }
-        }
-
-        // SAFETY: `this` was just allocated above; `&mut uv_pipe` is scoped to
-        // this call.
-        let init_result = unsafe { (*this).uv_pipe.init((*this).vm.uv_loop().cast(), false) };
-        if init_result.is_err() {
+        let loop_ = owned.vm.uv_loop();
+        if owned.uv_pipe.init(loop_, false).is_err() {
             return Err(ListenPipeError::Other(crate::Error::FailedToInitPipe));
         }
-        cleanup.1 = true;
+        let pipe = ListeningPipe(owned.into_non_null());
 
-        let listen_rc = if path[path.len() - 1] == 0 {
-            // is already null terminated
-            // SAFETY: `this` is live; `&mut uv_pipe` is scoped to this call.
-            unsafe {
-                (*this).uv_pipe.listen_named_pipe(
-                    &path[..path.len() - 1],
-                    backlog,
-                    this.cast::<c_void>(),
-                    Self::uv_on_client_connect,
-                )
-            }
-        } else {
-            let mut path_buf = bun_paths::path_buffer_pool::get();
-            // we need to null terminate the path
-            let len = path.len().min(path_buf.len() - 1);
-            path_buf[..len].copy_from_slice(&path[..len]);
-            path_buf[len] = 0;
-            // SAFETY: `this` is live; `&mut uv_pipe` is scoped to this call.
-            unsafe {
-                (*this).uv_pipe.listen_named_pipe(
-                    &path_buf[..len],
-                    backlog,
-                    this.cast::<c_void>(),
-                    Self::uv_on_client_connect,
-                )
-            }
+        // SAFETY: `this` is live; `&mut uv_pipe` is scoped to this call.
+        let listen_rc = unsafe {
+            (*this).uv_pipe.listen_named_pipe(
+                &bun_paths::Path::from(path.strip_suffix(b"\0").unwrap_or(path)),
+                backlog,
+                this.cast::<c_void>(),
+                Self::uv_on_client_connect,
+            )
         };
         if listen_rc.is_err() {
             // Surface the real error code: EADDRINUSE (name taken) vs
@@ -1827,32 +1600,19 @@ impl WindowsNamedPipeListeningContext {
         // SAFETY: `this` is live; `&mut uv_pipe` is scoped to this call.
         unsafe { (*this).uv_pipe.unref() };
 
-        let (this, _) = scopeguard::ScopeGuard::into_inner(cleanup);
-        Ok(this)
-    }
-
-    fn deinit(this: *mut Self) {
-        // SAFETY: `this` is a live `heap::alloc` allocation; this is the last owner.
-        unsafe {
-            (*this).listener = None;
-            drop(bun_core::heap::take(this));
-        }
+        Ok(pipe)
     }
 }
 
 /// `us_dispatch_server_name` for a socket adopted into TLS, which has no listen
 /// socket. Only the fd-adopt path registers this, not the duplex wrap.
-///
-/// # Safety
-/// `socket` is the live us_socket_t processing this ClientHello and `hostname`
-/// is NUL-terminated for the call. JS-thread only.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn us_dispatch_socket_server_name(
-    socket: *mut uws_sys::us_socket_t,
-    hostname: *const core::ffi::c_char,
+    socket: Option<&uws_sys::us_socket_t>,
+    hostname: CStrRef<'_>,
     abort_handshake: Option<&mut core::ffi::c_int>,
-) -> *mut uws_sys::SslCtx {
-    dispatch_server_name(socket, hostname, abort_handshake).cast()
+) -> Option<boring_sys::OwnedSslCtx> {
+    dispatch_server_name(socket, hostname, abort_handshake)
 }
 
 /// Shared decoding of what the JS SNI handler returned. See
@@ -1860,37 +1620,36 @@ pub(crate) extern "C" fn us_dispatch_socket_server_name(
 fn decode_sni_result(
     result: JSValue,
     abort_handshake: Option<&mut core::ffi::c_int>,
-) -> *mut c_void {
+) -> Option<boring_sys::OwnedSslCtx> {
     if result.is_boolean() && result.to_boolean() {
         if let Some(abort_handshake) = abort_handshake {
             *abort_handshake = 2;
         }
-        return core::ptr::null_mut();
+        return None;
     }
     if result.to_error().is_some() {
         if let Some(abort_handshake) = abort_handshake {
             *abort_handshake = 1;
         }
-        return core::ptr::null_mut();
+        return None;
     }
     if result.is_undefined_or_null() {
-        return core::ptr::null_mut();
+        return None;
     }
     if let Some(sc) = result.as_class_ref::<SecureContext>() {
+        super::socket_body::install_alpn_selector(&sc.ctx);
         // The C dispatcher frees this +1 after `SSL_set_SSL_CTX` takes its own.
-        let ctx = sc.ctx.clone().into_raw();
-        super::socket_body::install_sni_alpn_selector(ctx);
-        return ctx.cast();
+        return Some(sc.ctx.clone());
     }
     // Anything else is not a SecureContext: Node treats this as an invalid SNI
     // context and drops the connection.
     if let Some(abort_handshake) = abort_handshake {
         *abort_handshake = 1;
     }
-    core::ptr::null_mut()
+    None
 }
 
-/// `openssl.c`'s `us_select_cert_cb` (the early select-certificate callback)
+/// `openssl.cpp`'s `us_select_cert_cb` (the early select-certificate callback)
 /// calls this FIRST for every ClientHello carrying a servername - the user
 /// SNICallback takes precedence over the static SNI tree (Node semantics) -
 /// so the JS callback can pick a context for the requested hostname. The
@@ -1902,40 +1661,26 @@ fn decode_sni_result(
 /// SNICallback sets `*abort_handshake = 2` instead: the handshake suspends
 /// (select-certificate retry) until the JS resolution calls
 /// `handle.resumeSNI(...)` -> `us_socket_sni_resolve()`.
-///
-/// # Safety
-/// `socket` is the live us_socket_t processing this ClientHello and `hostname`
-/// is NUL-terminated for the call. JS-thread only.
 extern "C" fn us_dispatch_server_name(
-    _ls: *mut uws_sys::ListenSocket,
-    hostname: *const core::ffi::c_char,
+    _ls: Option<&uws_sys::ListenSocket>,
+    hostname: CStrRef<'_>,
     abort_handshake: Option<&mut core::ffi::c_int>,
-    socket: *mut c_void,
-) -> *mut c_void {
-    dispatch_server_name(socket.cast(), hostname, abort_handshake)
+    socket: Option<&uws_sys::us_socket_t>,
+) -> Option<boring_sys::OwnedSslCtx> {
+    dispatch_server_name(socket, hostname, abort_handshake)
 }
 
 fn dispatch_server_name(
-    socket: *mut uws_sys::us_socket_t,
-    hostname: *const core::ffi::c_char,
+    socket: Option<&uws_sys::us_socket_t>,
+    hostname: CStrRef<'_>,
     abort_handshake: Option<&mut core::ffi::c_int>,
-) -> *mut c_void {
+) -> Option<boring_sys::OwnedSslCtx> {
     jsc::mark_binding!();
-    if socket.is_null() || hostname.is_null() {
-        return core::ptr::null_mut();
-    }
-    let s_ref = uws_sys::us_socket_t::opaque_mut(socket);
-    if s_ref.kind() != uws_sys::SocketKind::BunSocketTls {
-        return core::ptr::null_mut();
-    }
-    let tls = match *s_ref.ext::<Option<bun_ptr::ThisPtr<TLSSocket>>>() {
-        Some(tls) => tls,
-        None => return core::ptr::null_mut(),
-    };
+    let tls = uws::SocketOwnerRef::<TLSSocket, true>::of(socket?)?.cloned()?;
     // An idle socket can drop its Handlers while the us_socket_t lives on;
     // `get_handlers()` would panic. Same guard as `select_alpn_callback`.
     if !tls.has_handlers() {
-        return core::ptr::null_mut();
+        return None;
     }
     // No `Handlers::enter`/`exit` scope here: that protocol tracks the
     // accepted-socket callback lifecycle, and running it from inside the
@@ -1943,7 +1688,7 @@ fn dispatch_server_name(
     let handlers = tls.get_handlers();
     let callback = handlers.on_server_name();
     if callback.is_empty() {
-        return core::ptr::null_mut();
+        return None;
     }
     let global = handlers.global_object;
     // The resume handle an asynchronous SNICallback uses (`handle.resumeSNI(...)`).
@@ -1957,10 +1702,8 @@ fn dispatch_server_name(
         None => TLSSocket::data_get_cached(socket_handle),
     }
     .unwrap_or(JSValue::UNDEFINED);
-    // SAFETY: `hostname` is NUL-terminated per the fn contract.
-    let name = unsafe { core::ffi::CStr::from_ptr(hostname) };
     // Peer-supplied SNI bytes, decoded as Latin-1 like Node's `OneByteString`.
-    let js_name = EncodedSlice::latin1(name.to_bytes()).to_js(&global);
+    let js_name = EncodedSlice::latin1(hostname.to_cstr().to_bytes()).to_js(&global);
     let result = match callback.call(&global, this_value, &[this_value, js_name, socket_handle]) {
         Ok(v) => v,
         Err(err) => global.take_exception(err),

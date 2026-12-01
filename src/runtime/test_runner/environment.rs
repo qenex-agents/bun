@@ -120,11 +120,11 @@ impl Environment {
         }
     }
 
-    pub(crate) fn load_entry_point(
+    pub(crate) fn load_entry_point<'a>(
         &mut self,
-        vm: &VirtualMachine,
+        vm: &'a VirtualMachine,
         path: &[u8],
-    ) -> crate::Result<*mut JSInternalPromise> {
+    ) -> crate::Result<&'a JSInternalPromise> {
         if !core::mem::replace(&mut self.is_entered, true) {
             if let Some(rejected) = self.enter(vm, path)? {
                 return Ok(rejected);
@@ -150,11 +150,11 @@ impl Environment {
 
     /// An unsupported pragma only warns, so files with pragmas that older `bun test` versions ignored keep running.
     #[optimize(size)]
-    fn enter(
+    fn enter<'a>(
         &mut self,
-        vm: &VirtualMachine,
+        vm: &'a VirtualMachine,
         path: &[u8],
-    ) -> crate::Result<Option<*mut JSInternalPromise>> {
+    ) -> crate::Result<Option<&'a JSInternalPromise>> {
         let kind = match &self.comment {
             None => self.project,
             Some(Ok(kind)) => *kind,
@@ -189,8 +189,8 @@ impl Environment {
             if let Some(project) = project {
                 teardown(vm, &project);
             }
-            if !rejected_preload.is_null() {
-                return Ok(Some(rejected_preload));
+            if rejected_preload.is_some() {
+                return Ok(rejected_preload);
             }
         }
 
@@ -214,10 +214,10 @@ pub(crate) fn is_in_preload() -> bool {
     VirtualMachine::get().is_in_preload.get()
 }
 
-fn rejected(vm: &VirtualMachine, err: JsError) -> crate::Result<*mut JSInternalPromise> {
+fn rejected(vm: &VirtualMachine, err: JsError) -> crate::Result<&JSInternalPromise> {
     let promise = JSPromise::rejected_promise_with_caught_exception(vm.global(), err)?;
     promise.set_handled();
-    Ok(std::ptr::from_mut(promise))
+    Ok(promise)
 }
 
 /// The reporter prints the file name lazily, so force it out before printing a warning about the file.
@@ -235,8 +235,7 @@ fn setup(
     path: &[u8],
     is_from_comment: bool,
 ) -> JsResult<Option<Strong>> {
-    let is_left =
-        Jest::runner().is_some_and(|runner| core::mem::take(&mut runner.environment_is_left));
+    let is_left = Jest::runner().is_some_and(|runner| runner.environment_is_left.take());
     if kind == TestEnvironment::Node && !is_left && !vm.test_isolation_state.shares_global.get() {
         return Ok(None);
     }
@@ -277,7 +276,7 @@ fn teardown(vm: &VirtualMachine, function: &Strong) {
         Ok(result) => {
             let Some(promise) = result.as_any_promise() else {
                 if let (true, Some(runner)) = (result == JSValue::TRUE, Jest::runner()) {
-                    runner.environment_is_left = true;
+                    runner.environment_is_left.set(true);
                 }
                 return;
             };

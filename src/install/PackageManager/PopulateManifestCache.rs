@@ -12,7 +12,7 @@ use crate::invalid_package_id;
 // `runTasks.rs` / `PackageManagerEnqueue.rs`).
 use super::PackageManager;
 use super::enqueue;
-use super::run_tasks::{self, RunTasksCallbacks};
+use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
 use crate::resolution::Tag as ResolutionTag;
 
@@ -60,37 +60,17 @@ fn start_manifest_task(
         manager.start_progress_bar_if_none();
     }
 
-    // reshaped for borrowck — `get_network_task()`
-    // borrows `&mut manager.preallocated_network_tasks`, so compute everything
-    // that needs `&manager` *before* taking that borrow, then populate the pool
-    // slot through a raw pointer (matches `runTasks::generate_network_task_for_tarball`).
-    let scope = bun_ptr::BackRef::new(manager.scope_for_package_name(pkg_name));
-    // Backref address only — stored, not dereffed in this function.
-    let manager_backref: *mut PackageManager = manager;
-
-    // Take the pool slot as a raw pointer so borrowck releases `manager` for the
-    // `enqueue_network_task` tail.
-    let net_ptr: *mut NetworkTask = run_tasks::get_network_task(manager);
-    // `write_init` is a full struct overwrite that resets every other field to
-    // its struct default. The slot may be uninitialized (heap fallback) or
-    // stale (reused hive slot).
-    // SAFETY: `net_ptr` is the unique handle to a freshly-vended pool slot; no
-    // other alias exists until we hand it to `enqueue_network_task`.
-    unsafe { NetworkTask::write_init(net_ptr, task_id, manager_backref) };
-    // SAFETY: `write_init` populated every field with a drop-safe value;
-    // `unsafe_http_client` is `MaybeUninit` and overwritten by `for_manifest`.
-    let task = unsafe { &mut *net_ptr };
-    // `scope` points into `manager.options` which is not mutated by
-    // `for_manifest` (it only writes the pool slot and `manager.log`).
+    let mut task = NetworkTask::create(manager, task_id);
     task.for_manifest(
+        manager,
         pkg_name,
-        scope.get(),
+        manager.scope_for_package_name(pkg_name),
         None,
         !is_required,
         needs_extended_manifest,
     )?;
 
-    enqueue::enqueue_network_task(manager, net_ptr);
+    enqueue::enqueue_network_task(manager, task);
     Ok(())
 }
 
@@ -102,15 +82,6 @@ pub enum Packages<'a> {
     Ids(&'a [PackageID]),
     /// The manifests of these packages themselves (by name), not of their dependencies; best-effort, so failures are warnings.
     Exact(&'a [PackageID]),
-}
-
-/// `RunTasksCallbacks` impl for the void-callback `runTasks` call in
-/// `populateManifestCache`.
-struct ManifestsOnlyCallbacks;
-impl RunTasksCallbacks for ManifestsOnlyCallbacks {
-    type Ctx = ();
-    const PROGRESS_BAR: bool = true;
-    const MANIFESTS_ONLY: bool = true;
 }
 
 /// Populate the manifest cache for packages included from `root_pkg_ids`. Only manifests of
@@ -146,7 +117,7 @@ pub fn populate_manifest_cache(
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let dependencies = lockfile.buffers.dependencies.as_slice();
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let pkgs = lockfile.packages.slice();
+    let pkgs = &lockfile.packages;
     let pkg_resolutions = pkgs.items_resolution();
     let pkg_names = pkgs.items_name();
     let pkg_dependencies = pkgs.items_dependencies();
@@ -323,8 +294,7 @@ pub fn populate_manifest_cache(
         let mut result = Ok(());
         manager.sleep_until(|manager| {
             let log_level = manager.options.log_level;
-            result =
-                run_tasks::run_tasks::<ManifestsOnlyCallbacks>(manager, &mut (), true, log_level);
+            result = run_tasks::run_tasks(manager, Caller::ManifestCache, true, log_level);
             result.is_err() || manager.pending_task_count() == 0
         });
 
@@ -345,7 +315,7 @@ pub fn print_fetch_failures(manager: &PackageManager) -> crate::Result<bool> {
     let failed_required = log.has_errors();
     if !log.msgs.is_empty() {
         Output::flush();
-        log.print(core::ptr::from_mut(Output::error_writer()))?;
+        log.print(Output::error_writer())?;
         log.reset();
     }
     Ok(failed_required)
